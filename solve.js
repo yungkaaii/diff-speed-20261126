@@ -210,46 +210,86 @@ function splitLines(text) {
 /**
  * Intern the lines of both texts to small integers. Two lines share an id
  * exactly when they are the same code units, newline or its absence
- * included: a last line without a newline is interned in a separate table
- * from the lines that end in one, so it never collides with them. Returns
- * the id arrays and the number of distinct ids.
+ * included: a last line without a newline is keyed with a '\n' suffix, so
+ * it never collides with a line that ends in one (split strips '\n' from
+ * every key, so no plain key can carry it). Returns the id arrays and the
+ * number of distinct ids.
  */
 function intern(ta, tb) {
   const map = new Map();
-  const bare = new Map();
   let next = 0;
-  const idOf = (s, isBare) => {
-    const mp = isBare ? bare : map;
-    let id = mp.get(s);
+  const A = new Int32Array(ta.n);
+  for (let i = 0; i < ta.n; i++) {
+    const bare = i === ta.n - 1 && !ta.endsNL;
+    const key = bare ? ta.parts[i] + '\n' : ta.parts[i];
+    let id = map.get(key);
     if (id === undefined) {
       id = next++;
-      mp.set(s, id);
+      map.set(key, id);
     }
-    return id;
-  };
-  const A = new Int32Array(ta.n);
-  for (let i = 0; i < ta.n; i++) A[i] = idOf(ta.parts[i], i === ta.n - 1 && !ta.endsNL);
+    A[i] = id;
+  }
   const B = new Int32Array(tb.n);
-  for (let i = 0; i < tb.n; i++) B[i] = idOf(tb.parts[i], i === tb.n - 1 && !tb.endsNL);
+  for (let i = 0; i < tb.n; i++) {
+    const bare = i === tb.n - 1 && !tb.endsNL;
+    const key = bare ? tb.parts[i] + '\n' : tb.parts[i];
+    let id = map.get(key);
+    if (id === undefined) {
+      id = next++;
+      map.set(key, id);
+    }
+    B[i] = id;
+  }
   return { A, B, next };
 }
 
 /**
- * A lower bound on the edit distance of the trimmed regions: the old lines
- * whose multiset count exceeds the new side's must be deleted, and the new
- * lines in excess must be inserted.
+ * A lower bound on the edit distance of the trimmed regions. Two parts.
+ * Multiset: the old lines whose count exceeds the new side's must be
+ * deleted, and the new lines in excess must be inserted. Unique lines: a
+ * line occurring exactly once on each side, if kept, must keep its relative
+ * order with every other kept unique line, so at most LIS-many of them can
+ * be kept (LIS over their new-side positions in old-side order); each other
+ * unique line costs one deletion and one insertion. The two parts count
+ * disjoint edits (unique lines contribute nothing to the multiset part), so
+ * their sum is a valid lower bound.
  */
 function lowerBound(A, B, N, M, next) {
-  const cnt = new Int32Array(next);
-  for (let i = 0; i < N; i++) cnt[A[i]]++;
-  let ins = 0;
+  const cntA = new Int32Array(next);
+  for (let i = 0; i < N; i++) cntA[A[i]]++;
+  const cntB = new Int32Array(next);
+  const posB = new Int32Array(next);
+  posB.fill(-1);
   for (let j = 0; j < M; j++) {
-    if (cnt[B[j]] > 0) cnt[B[j]]--;
-    else ins++;
+    const id = B[j];
+    cntB[id]++;
+    const p = posB[id];
+    if (p === -1) posB[id] = j;
+    else if (p >= 0) posB[id] = -2;
   }
-  let dels = 0;
-  for (let i = 0; i < next; i++) dels += cnt[i];
-  return dels + ins;
+  let dlb = 0;
+  for (let i = 0; i < next; i++) dlb += cntA[i] > cntB[i] ? cntA[i] - cntB[i] : cntB[i] - cntA[i];
+  // Longest increasing subsequence of the unique lines' new-side positions.
+  const tails = new Int32Array(next);
+  let tlen = 0;
+  let uniq = 0;
+  for (let i = 0; i < N; i++) {
+    const id = A[i];
+    if (cntA[id] === 1 && cntB[id] === 1) {
+      uniq++;
+      const x = posB[id];
+      let lo = 0;
+      let hi = tlen;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tails[mid] < x) lo = mid + 1;
+        else hi = mid;
+      }
+      tails[lo] = x;
+      if (lo === tlen) tlen++;
+    }
+  }
+  return dlb + 2 * (uniq - tlen);
 }
 
 /** A line as the patch writes it: its op, the line's text, a newline, and "%" on a line of its own when it had none. */
@@ -352,7 +392,7 @@ export function run(input) {
     Bw[M] = next + 1;
     // Band the search by twice the multiset lower bound; fall back to the
     // full search if the band ever gives up.
-    const U = 2 * lowerBound(As, Bs, N, M, next);
+    const U = Math.ceil(1.45 * lowerBound(As, Bs, N, M, next));
     let found = forward(Aw, Bw, N, M, U);
     if (found === null) found = forward(Aw, Bw, N, M, null);
     runs.push(...backtrack(Aw, Bw, N, M, found.D, found.k));

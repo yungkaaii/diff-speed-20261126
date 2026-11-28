@@ -18,22 +18,29 @@
 // alone.
 //
 // How this is fast: the reference builds a linked list of path objects for
-// every (d, k) pair, which is millions of small allocations. This module keeps
-// the same search but stores, for every d, only the furthest old position
-// reached on each diagonal (one Int32Array layer per d, laid out back to back
-// in a single flat buffer), then walks the layers backwards to recover the
-// exact script the forward search chose. No objects are allocated per pair,
-// and the only line comparisons are the short snake walks and the
-// prefix/suffix trims. Each case is answered alone from fresh state; the
-// snapshot buffer is only scratch space, fully rewritten for every case.
+// every (d, k) pair of the search — millions of small allocations. This module
+// keeps the same search, with the same tie-break and no edge-diagonal pruning,
+// but stores only the furthest point reached on each diagonal: one Int32Array
+// layer per d, laid out back to back in a single flat buffer, and walks the
+// layers backwards to recover the exact script the forward search chose. Lines
+// are interned to small integers once per case, so the search compares ints,
+// never strings, and no objects are allocated per pair. The search is also
+// banded: a path of d edits that ends on the final diagonal kF = N - M must
+// sit within |k - kF| <= D - d, and D is at most twice a cheap multiset lower
+// bound (the lines either side must delete or insert), so the search only
+// visits diagonals within that band, one cell wider on each side so every
+// neighbour it reads was computed; if the band ever fails to reach the end,
+// the full unbanded search runs instead, so the answer is always the
+// reference's. Each case is answered alone from fresh state; the snapshot
+// buffer is only scratch space, fully rewritten for every case.
 
 const KEEP = 0;
 const DEL = 1;
 const INS = 2;
 
-// No path on a diagonal yet. A real old position is >= -1 (-1: no old line
-// consumed yet, e.g. an insertion-only path), so -2 can never be one.
-const NONE = -2;
+// No path on a diagonal yet. A real point is an old-line count >= 0, so -1
+// can never be one.
+const NONE = -1;
 
 // Layer d holds d + 1 diagonals, j = 0..d for k = 2j - d, plus one sentinel
 // cell on each side. base(d) = sum_{i<d} (i + 3) = d*(d-1)/2 + 3*d, so layer
@@ -56,70 +63,85 @@ function growSnap(d) {
   snap = next;
 }
 
-/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
-function tokenize(text) {
-  const parts = text.split('\n');
-  const lines = new Array(parts.length);
-  const last = parts.length - 1;
-  for (let i = 0; i < last; i++) lines[i] = parts[i] + '\n';
-  if (parts[last] !== '') lines[last] = parts[last];
-  else lines.length = last;
-  return lines;
-}
-
 /**
- * Myers's forward search on the trimmed line arrays A (length N) and B
- * (length M). Returns { D, k } with D the edit distance and k the diagonal
- * the first reaching path ends on; the V layers stay in `snap` for the
- * backtrack.
+ * Myers's forward search on the trimmed interned line ids A (length N) and B
+ * (length M). A and B carry one sentinel id each past their end, distinct
+ * from every real id and from each other, so a snake stops at either end
+ * without a bounds check. Positions are counts of lines consumed (x old, y
+ * new), so a point (x, y) sits on diagonal k = x - y. With a band limit U
+ * (an upper bound on the edit distance), only diagonals within
+ * |k - (N - M)| <= U - d + 1 are visited; with U = null every diagonal is.
+ * Returns { D, k } with D the edit distance and k the diagonal the first
+ * reaching path ends on, or null when the band gives up (d passed U); the V
+ * layers stay in `snap` for the backtrack.
  */
-function forward(A, B, N, M) {
+function forward(A, B, N, M, U) {
+  const kF = N - M;
   // d = 0: the snake from the start.
-  let p = -1;
-  let q = -1;
-  while (p + 1 < N && q + 1 < M && A[p + 1] === B[q + 1]) {
-    p++;
-    q++;
+  let x = 0;
+  let y = 0;
+  while (A[x] === B[y]) {
+    x++;
+    y++;
   }
   snap[0] = NONE;
-  snap[1] = p;
+  snap[1] = x;
   snap[2] = NONE;
-  if (p + 1 >= N && q + 1 >= M) return { D: 0, k: 0 };
+  if (x >= N && y >= M) return { D: 0, k: 0 };
 
   let pb = 0; // base of layer d - 1
   let cb = 3; // base of layer d
-  for (let d = 1; ; d++) {
+  for (let d = 1; U === null || d <= U; d++) {
     if (layerNeed(d) > snap.length) growSnap(d);
     const S = snap;
     S[cb] = NONE;
     S[cb + d + 2] = NONE;
-    let k = -d;
-    // rem is the (d-1)-value on diagonal k - 1; it is the previous
+    // The band's j range this layer: k = 2j - d within |k - kF| <= U - d + 1
+    // (one wider than the proof needs, so the neighbours below were stored).
+    let jLo = 0;
+    let jHi = d;
+    if (U !== null) {
+      jLo = Math.ceil((kF - U - 1 + 2 * d) / 2);
+      if (jLo < 0) jLo = 0;
+      jHi = Math.floor((kF + U + 1) / 2);
+      if (jHi > d) jHi = d;
+      if (jLo > jHi) return null;
+    }
+    let k = 2 * jLo - d;
+    // rem is the (d-1)-point on diagonal k - 1; it is the previous
     // iteration's add, so it is read once, not twice.
-    let rem = S[pb];
-    for (let j = 0; j <= d; j++, k += 2) {
+    let rem = S[pb + jLo];
+    for (let j = jLo; j <= jHi; j++, k += 2) {
       const add = S[pb + j + 1];
-      const canRem = rem !== NONE && rem + 1 < N;
-      const canAdd = add !== NONE && add - k < M;
-      if (!canRem && !canAdd) {
+      // Deletion: from rem, one old line further, when rem is a path and an
+      // old line is left (it consumes old line rem). Insertion: from add,
+      // one new line further, when add is a path and a new line is left (it
+      // consumes new line add - k - 1). Either is -1 when it is no candidate.
+      const byDel = rem >= 0 && rem < N ? rem + 1 : -1;
+      const byIns = add >= 0 && add - k <= M ? add : -1;
+      // The further into the old text; on a tie both values are the same
+      // number, so the branchless max keeps the deletion's, as the rule says.
+      const diff = byDel - byIns;
+      const pp = byDel - (diff & (diff >> 31));
+      if (pp < 0) {
         S[cb + 1 + j] = NONE;
         rem = add;
         continue;
       }
-      // Deletion when it reaches at least as far into the old text.
-      let pp = canRem && (!canAdd || rem + 1 >= add) ? rem + 1 : add;
-      let qq = pp - k;
-      while (pp + 1 < N && qq + 1 < M && A[pp + 1] === B[qq + 1]) {
-        pp++;
-        qq++;
+      let xx = pp;
+      let yy = pp - k;
+      while (A[xx] === B[yy]) {
+        xx++;
+        yy++;
       }
-      S[cb + 1 + j] = pp;
-      if (pp + 1 >= N && qq + 1 >= M) return { D: d, k };
+      S[cb + 1 + j] = xx;
+      if (xx >= N && yy >= M) return { D: d, k };
       rem = add;
     }
     pb = cb;
     cb += d + 3;
   }
+  return null;
 }
 
 /**
@@ -135,21 +157,21 @@ function backtrack(A, B, N, M, D, k) {
     const cb = layerBase(d);
     const pb = layerBase(d - 1);
     const j = (k + d) >> 1;
-    const pPost = snap[cb + 1 + j];
+    const xPost = snap[cb + 1 + j];
     const rem = snap[pb + j];
     const add = snap[pb + j + 1];
-    const canRem = rem !== NONE && rem + 1 < N;
-    const canAdd = add !== NONE && add - k < M;
-    let pPre;
+    const byDel = rem >= 0 && rem < N ? rem + 1 : -1;
+    const byIns = add >= 0 && add - k <= M ? add : -1;
+    let xPre;
     let isDel;
-    if (canRem && (!canAdd || rem + 1 >= add)) {
-      pPre = rem + 1;
+    if (byDel >= byIns) {
+      xPre = byDel;
       isDel = true;
     } else {
-      pPre = add;
+      xPre = byIns;
       isDel = false;
     }
-    const s = pPost - pPre;
+    const s = xPost - xPre;
     if (s > 0) {
       kinds.push(KEEP);
       counts.push(s);
@@ -158,7 +180,7 @@ function backtrack(A, B, N, M, D, k) {
     counts.push(1);
     k = isDel ? k - 1 : k + 1;
   }
-  const s0 = snap[1] + 1;
+  const s0 = snap[1];
   if (s0 > 0) {
     kinds.push(KEEP);
     counts.push(s0);
@@ -174,13 +196,71 @@ function backtrack(A, B, N, M, D, k) {
   return runs;
 }
 
-/** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
-function written(op, line) {
-  return line.endsWith('\n') ? op + line : op + line + '\n%\n';
+/**
+ * A text cut into lines: the split parts, the line count, and whether the
+ * text ends in a newline (only the last line can lack one).
+ */
+function splitLines(text) {
+  const parts = text.split('\n');
+  if (text === '') return { parts, n: 0, endsNL: false };
+  if (text.endsWith('\n')) return { parts, n: parts.length - 1, endsNL: true };
+  return { parts, n: parts.length, endsNL: false };
 }
 
-/** The patch of the full line arrays a (n lines) and b (m lines) for the given runs. */
-function patch(a, b, n, m, runs) {
+/**
+ * Intern the lines of both texts to small integers. Two lines share an id
+ * exactly when they are the same code units, newline or its absence
+ * included: a last line without a newline is interned in a separate table
+ * from the lines that end in one, so it never collides with them. Returns
+ * the id arrays and the number of distinct ids.
+ */
+function intern(ta, tb) {
+  const map = new Map();
+  const bare = new Map();
+  let next = 0;
+  const idOf = (s, isBare) => {
+    const mp = isBare ? bare : map;
+    let id = mp.get(s);
+    if (id === undefined) {
+      id = next++;
+      mp.set(s, id);
+    }
+    return id;
+  };
+  const A = new Int32Array(ta.n);
+  for (let i = 0; i < ta.n; i++) A[i] = idOf(ta.parts[i], i === ta.n - 1 && !ta.endsNL);
+  const B = new Int32Array(tb.n);
+  for (let i = 0; i < tb.n; i++) B[i] = idOf(tb.parts[i], i === tb.n - 1 && !tb.endsNL);
+  return { A, B, next };
+}
+
+/**
+ * A lower bound on the edit distance of the trimmed regions: the old lines
+ * whose multiset count exceeds the new side's must be deleted, and the new
+ * lines in excess must be inserted.
+ */
+function lowerBound(A, B, N, M, next) {
+  const cnt = new Int32Array(next);
+  for (let i = 0; i < N; i++) cnt[A[i]]++;
+  let ins = 0;
+  for (let j = 0; j < M; j++) {
+    if (cnt[B[j]] > 0) cnt[B[j]]--;
+    else ins++;
+  }
+  let dels = 0;
+  for (let i = 0; i < next; i++) dels += cnt[i];
+  return dels + ins;
+}
+
+/** A line as the patch writes it: its op, the line's text, a newline, and "%" on a line of its own when it had none. */
+function written(op, text, hasNL) {
+  return hasNL ? op + text + '\n' : op + text + '\n%\n';
+}
+
+/** The patch of the two texts for the given runs (kinds and counts over their lines). */
+function patch(ta, tb, runs) {
+  const n = ta.n;
+  const m = tb.n;
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
   const changes = [];
   let o = 0;
@@ -230,12 +310,12 @@ function patch(a, b, n, m, runs) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written('=', a[at]));
-      for (let i = 0; i < c.dels; i++) out.push(written('-', a[c.o + i]));
-      for (let i = 0; i < c.ins; i++) out.push(written('+', b[c.p + i]));
+      for (; at < c.o; at++) out.push(written('=', ta.parts[at], at < n - 1 || ta.endsNL));
+      for (let i = 0; i < c.dels; i++) out.push(written('-', ta.parts[c.o + i], c.o + i < n - 1 || ta.endsNL));
+      for (let i = 0; i < c.ins; i++) out.push(written('+', tb.parts[c.p + i], c.p + i < m - 1 || tb.endsNL));
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written('=', a[at]));
+    for (; at < oldEnd; at++) out.push(written('=', ta.parts[at], at < n - 1 || ta.endsNL));
   }
   return out.join('');
 }
@@ -245,26 +325,38 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('solve: the input is { old, new }, two strings');
   }
-  const a = tokenize(input.old);
-  const b = tokenize(input.new);
-  const n = a.length;
-  const m = b.length;
+  const ta = splitLines(input.old);
+  const tb = splitLines(input.new);
+  const n = ta.n;
+  const m = tb.n;
+  const { A, B, next } = intern(ta, tb);
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
-  while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
+  while (prefix < n && prefix < m && A[prefix] === B[prefix]) prefix++;
   let suffix = 0;
-  while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
+  while (suffix < n - prefix && suffix < m - prefix && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
   const N = n - prefix - suffix;
   const M = m - prefix - suffix;
 
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
   if (N !== 0 || M !== 0) {
-    const A = a.slice(prefix, n - suffix);
-    const B = b.slice(prefix, m - suffix);
-    const { D, k } = forward(A, B, N, M);
-    runs.push(...backtrack(A, B, N, M, D, k));
+    const As = A.subarray(prefix, n - suffix);
+    const Bs = B.subarray(prefix, m - suffix);
+    // The trimmed arrays with one sentinel id each past their end.
+    const Aw = new Int32Array(N + 1);
+    Aw.set(As);
+    Aw[N] = next;
+    const Bw = new Int32Array(M + 1);
+    Bw.set(Bs);
+    Bw[M] = next + 1;
+    // Band the search by twice the multiset lower bound; fall back to the
+    // full search if the band ever gives up.
+    const U = 2 * lowerBound(As, Bs, N, M, next);
+    let found = forward(Aw, Bw, N, M, U);
+    if (found === null) found = forward(Aw, Bw, N, M, null);
+    runs.push(...backtrack(Aw, Bw, N, M, found.D, found.k));
   }
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
-  return patch(a, b, n, m, runs);
+  return patch(ta, tb, runs);
 }
